@@ -15,7 +15,13 @@
   6. 拔掉 flow-demo-001 绑定的 Eth1 成员（新报告 ready=false）-> 该流失去成员，
      再次发送时换线到 Eth4（reassigned），继续发送则保持新绑定；
   7. 再把 Eth2、Eth3 置为未就绪 -> 活动数降到 1，门槛再次拦截发帧；
-  8. 全部端口用更新的采样报告恢复 -> 活动数回到 4，新流与旧流均可正常转发。
+  8. 全部端口用更新的采样报告恢复 -> 活动数回到 4，新流与旧流均可正常转发；
+  9. 送达凭证与到达确认：
+     - 无中断在途帧 -> delivered；重复提交返回首次结果；
+     - 发帧后成员短暂失效（即使恢复）-> lost；
+     - 发帧后接线批次变化（即使改回）-> lost；
+     - 跌破门槛只拦新发帧，在途帧仍 delivered；
+     - 乱序旧报告不影响在途帧；reset 后旧凭证失效（410 RECEIPT_EXPIRED）。
 
 用法：
     python3 scripts/demo.py [BASE_URL]
@@ -373,8 +379,139 @@ def main() -> int:
           and (rec_old2.get("selected") or {}).get("link_id") == L1,
           f"selection={rec_old2.get('selection')} link={(rec_old2.get('selected') or {}).get('link_id')}")
 
+    # ------------------------------------------------------------------ 9
+    section("步骤 9｜送达凭证与到达确认（delivered / lost）")
+
+    def send(flow_id: str, frame_id: str) -> dict[str, Any]:
+        _, body = api.call("POST", f"/api/flows/{flow_id}/send", {"frame_id": frame_id})
+        return body
+
+    def confirm(token: str, verbose: bool = True) -> dict[str, Any]:
+        _, body = api.call("POST", f"/api/receipts/{token}/arrival", verbose=verbose)
+        return body
+
+    # 9.1 发帧成功响应必须附凭证
+    frame_del = send("flow-receipt-ok", "frame-rcp-delivered")
+    receipt_del = frame_del.get("receipt") or {}
+    token_del = receipt_del.get("token", "")
+    check("发帧成功响应附带 receipt 凭证",
+          bool(token_del) and receipt_del.get("status") == "pending"
+          and receipt_del.get("confirm_endpoint", "").endswith(f"/api/receipts/{token_del}/arrival"),
+          token_del)
+    check("凭证带有本轮轮次号且格式为 rcp-<epoch>-<seq>-<hex>",
+          token_del.startswith(f"rcp-{receipt_del.get('epoch')}-"), token_del)
+
+    # 9.2 无中断在途帧 -> delivered
+    view_del = confirm(token_del)
+    check("无中断在途帧确认到达 outcome=delivered",
+          view_del.get("outcome") == "delivered" and view_del.get("reasons") == [],
+          json.dumps(view_del, ensure_ascii=False))
+    check("首次确认 repeat=false、confirm_count=1",
+          view_del.get("repeat") is False and view_del.get("confirm_count") == 1, "")
+
+    # 9.3 重复提交返回首次结果
+    view_del2 = confirm(token_del, verbose=False)
+    check("重复提交凭证返回首次结果且 repeat=true、confirm_count=2",
+          view_del2.get("outcome") == "delivered" and view_del2.get("repeat") is True
+          and view_del2.get("confirm_count") == 2
+          and view_del2.get("confirmed_at") == view_del.get("confirmed_at"),
+          f"{view_del2.get('outcome')}/{view_del2.get('confirm_count')}")
+
+    # 9.4 发帧后成员短暂失效并恢复 -> 即使确认时已恢复仍 lost
+    frame_flap = send("flow-receipt-flap", "frame-rcp-flap")
+    token_flap = frame_flap["receipt"]["token"]
+    flap_eth = frame_flap["selected"]["selected_ports"][A]
+    flap_link = frame_flap["selected"]["link_id"]
+    flap_batch = frame_flap["selected"]["batch"]  # 用该链路自身批次，避免制造额外批次不一致
+    api.call("POST", "/api/reports/batch", {"reports": [
+        report(A, flap_eth, 10, 40, B, flap_eth, flap_batch, False),
+        report(A, flap_eth, 10, 41, B, flap_eth, flap_batch, True),
+    ]})
+    _, st_flap = api.call("GET", "/api/status", verbose=False)
+    flap_link_now = find_link(st_flap, flap_link)
+    check("确认时原成员已恢复活动", flap_link_now is not None and flap_link_now["active"] is True, "")
+    view_flap = confirm(token_flap)
+    check("批量上报中的短暂失效 -> outcome=lost（恢复也不改变判定）",
+          view_flap.get("outcome") == "lost"
+          and any("member_became_inactive" in x for x in view_flap.get("reasons", [])),
+          json.dumps(view_flap.get("reasons"), ensure_ascii=False))
+
+    # 9.5 发帧后接线批次变化（再改回原批次）-> lost
+    frame_batch = send("flow-receipt-batch", "frame-rcp-batch")
+    token_batch = frame_batch["receipt"]["token"]
+    batch_eth = frame_batch["selected"]["selected_ports"][A]
+    # 该链路两端当前批次（取 A 侧生效批次即可，同链批次一致）
+    batch_now = next(p["batch"] for p in (api.call("GET", "/api/ports", verbose=False)[1]).get("ports", [])
+                     if p["device"] == A and p["port"] == batch_eth)
+    api.call("POST", "/api/reports", report(A, batch_eth, 10, 42, B, batch_eth, "BATCH-TEMP", True))
+    api.call("POST", "/api/reports", report(A, batch_eth, 10, 43, B, batch_eth, batch_now, True))
+    view_batch = confirm(token_batch)
+    check("换过接线批次（即使改回）-> outcome=lost，原因含 wiring_batch_changed",
+          view_batch.get("outcome") == "lost"
+          and any("wiring_batch_changed" in x for x in view_batch.get("reasons", [])),
+          json.dumps(view_batch.get("reasons"), ensure_ascii=False))
+
+    # 9.6 跌破门槛：新帧被拒（无凭证），在途帧仍可 delivered
+    frame_inf = send("flow-receipt-inflight", "frame-rcp-inflight")
+    token_inf = frame_inf["receipt"]["token"]
+    api.call("PUT", "/api/config", {"min_active_links": 5})  # 活动 4 < 5
+    _, rej3 = api.call("POST", "/api/flows/flow-receipt-new/send",
+                       {"frame_id": "frame-rcp-blocked"})
+    check("跌破门槛后新发帧被拒且不附凭证",
+          rej3.get("outcome") == "rejected" and rej3.get("receipt") is None,
+          rej3.get("reason", ""))
+    view_inf = confirm(token_inf)
+    check("门槛跌破但原成员一直活动、批次未变 -> 在途帧仍 delivered",
+          view_inf.get("outcome") == "delivered", json.dumps(view_inf, ensure_ascii=False))
+    api.call("PUT", "/api/config", {"min_active_links": 2})
+
+    # 9.7 未生效的旧（乱序）报告不影响在途帧
+    frame_stale = send("flow-receipt-stale", "frame-rcp-stale")
+    token_stale = frame_stale["receipt"]["token"]
+    stale_eth = frame_stale["selected"]["selected_ports"][A]
+    _, ack_stale = api.call("POST", "/api/reports",
+                            report(A, stale_eth, 9, 0, B, stale_eth, "BATCH-OLD", False))
+    check("在途期间到达的旧采样报告仍被忽略 applied=false",
+          ack_stale.get("applied") is False, ack_stale.get("reason", ""))
+    view_stale = confirm(token_stale)
+    check("未生效旧报告不影响结果 -> delivered",
+          view_stale.get("outcome") == "delivered", json.dumps(view_stale, ensure_ascii=False))
+
+    # 9.8 凭证在发帧记录滚出列表后仍可用（MAX_FRAMES=200，连发 205 帧）
+    token_keep = token_stale
+    # 前面步骤改动过若干端口状态；先重建 4 条活动链路并把门槛降到 1，保证批量发帧成功
+    api.call("PUT", "/api/config", {"min_active_links": 1})
+    for eth, batch in (("Eth1", BA), ("Eth2", BA), ("Eth3", BB), ("Eth4", BB)):
+        api.call("POST", "/api/reports/batch", {"reports": [
+            report(A, eth, 10, 50, B, eth, batch, True),
+            report(B, eth, 10, 50, A, eth, batch, True),
+        ]})
+    for i in range(205):
+        send(f"flow-bulk-{i:03d}", f"frame-bulk-{i:04d}")
+    _, frames_body = api.call("GET", "/api/frames?limit=500", verbose=False)
+    frame_ids = {f.get("frame_id") for f in frames_body.get("frames", [])}
+    check("发帧记录已滚出最近列表（上限 200）",
+          "frame-rcp-stale" not in frame_ids and len(frame_ids) == 200,
+          f"listed={len(frame_ids)}")
+    view_keep = confirm(token_keep, verbose=False)
+    check("滚出发帧列表后凭证仍可确认且结果不变",
+          view_keep.get("outcome") == "delivered", json.dumps(view_keep, ensure_ascii=False))
+
+    # 9.9 未知凭证 / 重置后旧凭证失效
+    code_unknown, unknown_body = api.call(
+        "POST", "/api/receipts/rcp-999-00000099-0123456789abcdef/arrival")
+    check("从未签发的凭证 -> 404 RECEIPT_UNKNOWN",
+          code_unknown == 404 and "RECEIPT_UNKNOWN" in json.dumps(unknown_body, ensure_ascii=False),
+          json.dumps(unknown_body, ensure_ascii=False))
+    old_token = token_keep
+    api.call("POST", "/api/reset")
+    code_expired, expired_body = api.call("POST", f"/api/receipts/{old_token}/arrival")
+    check("重置演练后旧凭证一律失效 -> 410 RECEIPT_EXPIRED",
+          code_expired == 410 and "RECEIPT_EXPIRED" in json.dumps(expired_body, ensure_ascii=False),
+          json.dumps(expired_body, ensure_ascii=False))
+
     # ------------------------------------------------------------------ 总览
-    section("步骤 9｜审计总览：流绑定表与最近事件")
+    section("步骤 10｜审计总览：流绑定表与最近事件")
     _, flows = api.call("GET", "/api/flows", verbose=True)
     print("\n流绑定摘要：")
     for flow in flows.get("flows", []):
@@ -395,7 +532,8 @@ def main() -> int:
             print(f"  FAILED: {name} {detail}")
     print(f"\n共 {len(CHECKS)} 项断言：通过 {passed}，失败 {failed}")
     if failed == 0:
-        print("✅ 演示全部符合预期：乱序旧报告被忽略、门槛拒发、恢复转发、流粘性与失员换线均验证通过。")
+        print("✅ 演示全部符合预期：乱序旧报告被忽略、门槛拒发、恢复转发、流粘性与失员换线、"
+              "送达凭证 delivered/lost 判定、重复确认与重置失效均验证通过。")
         print("   可打开交互式文档查看：http://127.0.0.1:8000/docs")
         return 0
     print("❌ 存在不符合预期的断言，请检查服务日志与上述响应。")

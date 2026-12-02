@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: lag-drill:1.0.0
+    image: lag-drill:1.1.0
     container_name: lag-drill
     ports:
       # 宿主机端口可用 PORT 覆盖：PORT=8080 docker compose up

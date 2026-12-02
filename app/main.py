@@ -31,13 +31,19 @@ service = LagService(group_id=GROUP_ID, min_active_links=MIN_ACTIVE_LINKS)
 
 app = FastAPI(
     title="机房聚合链路恢复演练 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "两台交换机（SW-A / SW-B）单组聚合链路（LAG-1）的接线报告接入、"
-        "活动链路判定、数量门槛闸门与按流选线/粘性换线模拟。\n\n"
+        "活动链路判定、数量门槛闸门与按流选线/粘性换线模拟，并支持在途帧的"
+        "送达凭证与到达确认。\n\n"
         "核心规则：同一端口以采样时刻较新的报告为准；两端互指、接线批次相同且"
         "都就绪才是活动链路；活动链路数低于门槛时拒发帧；旧流绑定的成员仍活动"
-        "则继续沿用，失去成员才重新选线。"
+        "则继续沿用，失去成员才重新选线。\n\n"
+        "送达判定：发帧成功响应附带 receipt token；接收端 POST "
+        "/api/receipts/{token}/arrival 确认到达。从发出到首次确认期间，原成员"
+        "只要失效过一次或换过接线批次即判 lost（即使确认时已恢复）；短暂失效也算"
+        "中断，未生效的旧报告不影响结果；跌破门槛只拦新发帧、不影响在途帧送达；"
+        "凭证本轮有效、滚出发帧列表仍可用、重复提交返回首次结果；reset 后旧凭证失效。"
     ),
 )
 
@@ -51,6 +57,8 @@ app.add_middleware(
 )
 
 FLOW_ID_PATTERN = r"^[\w][\w.\-:]{0,63}$"
+# 凭证 token 形如 rcp-<轮次>-<8 位序号>-<16 位十六进制>
+RECEIPT_TOKEN_PATTERN = r"^rcp-\d+-\d{8}-[0-9a-f]{16}$"
 
 
 @app.get("/", tags=["meta"], summary="服务根信息与主要端点")
@@ -70,6 +78,10 @@ def root() -> dict[str, Any]:
             "send": "POST /api/flows/{flow_id}/send",
             "flows": "GET /api/flows",
             "flow_detail": "GET /api/flows/{flow_id}",
+            "arrival": "POST /api/receipts/{token}/arrival",
+            "receipts": "GET /api/receipts",
+            "receipt_detail": "GET /api/receipts/{token}",
+            "link_history": "GET /api/link-history",
             "events": "GET /api/events",
             "frames": "GET /api/frames",
             "reset": "POST /api/reset",
@@ -86,6 +98,7 @@ def healthz() -> dict[str, Any]:
         "service": "lag-drill",
         "version": app.version,
         "group_id": cfg["group_id"],
+        "epoch": cfg["epoch"],
         "min_active_links": cfg["min_active_links"],
         "active_link_count": status["active_count"],
         "forwarding_ready": status["forwarding_ready"],
@@ -205,6 +218,61 @@ def get_flow(
     if flow is None:
         raise HTTPException(status_code=404, detail=f"流 {flow_id} 尚无发送记录/绑定")
     return flow
+
+
+# ---------------------------------------------------------------------------
+# 送达凭证与到达确认
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/receipts/{token}/arrival",
+    tags=["receipts"],
+    summary="接收端持送达凭证确认到达：判定 delivered（送达）或 lost（丢失）",
+)
+def confirm_arrival(
+    token: str = Path(..., min_length=8, max_length=80, pattern=RECEIPT_TOKEN_PATTERN,
+                      description="发帧成功响应中 receipt.token"),
+) -> dict[str, Any]:
+    try:
+        return service.confirm_arrival(token)
+    except LookupError as exc:
+        # 凭证从未签发或已随重置失效 -> 404，结构化原因码区分两种情形。
+        detail = str(exc)
+        status_code = 410 if detail.startswith("RECEIPT_EXPIRED") else 404
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/receipts", tags=["receipts"], summary="查看本轮已签发凭证及其送达判定状态")
+def list_receipts(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    receipts = service.list_receipts(limit=limit)
+    return {"epoch": service.get_config().get("epoch"), "count": len(receipts), "receipts": receipts}
+
+
+@app.get(
+    "/api/receipts/{token}",
+    tags=["receipts"],
+    summary="按凭证查询状态（不产生/不改变首次到达判定；重复确认的结果以此处为准）",
+)
+def get_receipt(
+    token: str = Path(..., min_length=8, max_length=80, pattern=RECEIPT_TOKEN_PATTERN),
+) -> dict[str, Any]:
+    receipt = service.get_receipt(token)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"本轮未签发过凭证 {token}（重置后旧凭证一律失效）")
+    return receipt
+
+
+@app.get(
+    "/api/link-history",
+    tags=["receipts"],
+    summary="各成员链路的累计历史：是否曾失效、是否曾换接线批次（在途帧判定依据）",
+)
+def get_link_history() -> dict[str, Any]:
+    history = service.list_link_history()
+    return {"count": len(history), "link_history": history}
 
 
 # ---------------------------------------------------------------------------

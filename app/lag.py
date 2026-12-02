@@ -16,6 +16,17 @@
 5. 流（flow_id）首次发送时按 flow_id 的 SHA-256 确定性哈希在活动链路中选一条
    成员并固定（pin）；之后只要原成员仍活动就继续沿用（sticky）；原成员失效后
    才按同一哈希规则在当前活动链路中重新选线（reassigned）。
+6. 发帧成功（forwarded）时在原响应中附上送达凭证（receipt token）。接收端拿凭证
+   调用到达 API，得到 delivered（送达）或 lost（丢失）的判定。
+7. 从发出到首次确认到达期间，帧所走的原成员只要“失效过一次”（链路出现非活动）
+   或“换过接线批次”（两端任一端口的生效批次不同于发帧时批次），即判该帧丢失；
+   即使到达确认时接线已经恢复，仍判丢失。
+8. 批量上报中的短暂失效也算一次中断；未生效的旧（乱序）报告不改变任何状态，
+   因此不影响判定结果。
+9. 聚合组跌破发帧门槛只拦截“新的发帧请求”；原成员一直活动且批次未变的在途帧，
+   到达确认时仍判送达。
+10. 凭证只在本轮（reset 周期）内有效：发帧记录滚出最近列表后凭证仍然可用；
+    重复提交同一凭证返回首次判定结果；重置演练后旧凭证一律失效。
 """
 
 from __future__ import annotations
@@ -34,6 +45,16 @@ from typing import Any
 REASON_STALE_SAMPLE = "older_sampled_at"
 REASON_INSUFFICIENT = "INSUFFICIENT_ACTIVE_LINKS"
 REASON_NO_ACTIVE = "NO_ACTIVE_LINKS"
+
+# 到达确认（凭证）相关原因码
+REASON_RECEIPT_UNKNOWN = "RECEIPT_UNKNOWN"        # 本轮从未签发过该凭证
+REASON_RECEIPT_EXPIRED = "RECEIPT_EXPIRED"        # 凭证属于已结束的演练轮次（reset 后失效）
+REASON_LINK_WAS_INACTIVE = "member_became_inactive"
+REASON_BATCH_CHANGED = "wiring_batch_changed"
+
+# 到达判定结果
+OUTCOME_DELIVERED = "delivered"
+OUTCOME_LOST = "lost"
 
 # 链路候选的非活动原因码（reasons 中可能同时出现多条）
 REASON_MISSING_REPORT = "peer_report_missing"
@@ -202,6 +223,8 @@ class LagService:
 
     MAX_EVENTS = 300
     MAX_FRAMES = 200
+    # 凭证库独立于发帧审计列表保留：发帧记录滚出 MAX_FRAMES 后凭证仍须可确认。
+    MAX_RECEIPTS = 2000
 
     def __init__(self, group_id: str = "LAG-1", min_active_links: int = 2) -> None:
         self.group_id = group_id or "LAG-1"
@@ -209,15 +232,22 @@ class LagService:
         self.min_active_links = int(min_active_links)
 
         self._lock = threading.RLock()
+        # 演练轮次：每次 reset 递增；凭证绑定签发时的轮次，跨轮次一律失效。
+        self._epoch = 1
         # 端口键 (device, port) -> 当前生效 Report
         self._reports: dict[tuple[str, str], Report] = {}
         # flow_id -> FlowState
         self._flows: dict[str, FlowState] = {}
         self._events: list[dict[str, Any]] = []
         self._frames: list[dict[str, Any]] = []
+        # 链路身份 link_id -> 历史状态（活动/批次），用于在途帧的中断判定
+        self._link_history: dict[str, dict[str, Any]] = {}
+        # receipt token -> 凭证记录（独立保留，不随发帧列表滚动而丢失）
+        self._receipts: dict[str, dict[str, Any]] = {}
 
         self._report_seq = 0
         self._frame_seq = 0
+        self._receipt_seq = 0
 
     # ----- 日志 -------------------------------------------------------------
 
@@ -233,6 +263,229 @@ class LagService:
         if len(self._frames) > self.MAX_FRAMES:
             del self._frames[: len(self._frames) - self.MAX_FRAMES]
 
+    # ----- 链路历史（在途帧中断判定） -----------------------------------------
+
+    def _update_link_history(self, links: list[LinkInfo]) -> None:
+        """按当前链路判定结果刷新每条链路的累计历史。
+
+        链路在“两端报告尚未凑齐”的首次观察期内必然不完整（非活动），这不算中断；
+        只有链路曾达到活动之后，活动/批次状态再发生变化才计入在途帧判定。为此给每条
+        链路维护一个单调递增的“状态代次”版本号 ``version``：
+
+        - 链路首次达到活动时建立活动基线（version=0），此前的不完整观察全部忽略；
+        - 此后每次“活动 -> 非活动”跳变（失效，哪怕只持续到下一条上报）令 version+1；
+        - 任一端口生效批次相对上次快照变化（换接线批次，含改回旧批次）令 version+1；
+        - 恢复活动本身不额外加代次（失效那一跳已经计过）。
+
+        凭证在发帧时固化当时 version；到达确认时 version 不同即说明发出后中断过。
+        未生效的乱序旧报告不会走到这里，因此不会污染历史。
+        """
+        now_iso = to_iso(utcnow())
+        for lk in links:
+            current_batches = {
+                str(lk.endpoint_a): lk.report_a.batch if lk.report_a else None,
+                str(lk.endpoint_b): lk.report_b.batch if lk.report_b else None,
+            }
+            entry = self._link_history.get(lk.link_id)
+            if entry is None:
+                # 首次观察：不完整链路先登记为“尚未建立活动基线”，不计任何中断。
+                self._link_history[lk.link_id] = {
+                    "link_id": lk.link_id,
+                    "baseline_established": lk.active,
+                    "version": 0,
+                    "ever_inactive": not lk.active,
+                    "batch_ever_changed": False,
+                    "batches": current_batches,
+                    "last_active": lk.active,
+                    "updated_at": now_iso,
+                }
+                continue
+
+            if not entry["baseline_established"]:
+                # 活动基线建立前的所有不完整观察都不产生代次；建立瞬间以当前状态为基线。
+                if lk.active:
+                    entry["baseline_established"] = True
+                    entry["ever_inactive"] = False
+                    entry["batches"] = current_batches
+                    entry["last_active"] = True
+                    entry["updated_at"] = now_iso
+                continue
+
+            # 基线已建立：活动 -> 非活动跳变计一次中断（短暂失效同样命中）。
+            if entry["last_active"] and not lk.active:
+                entry["version"] += 1
+                entry["ever_inactive"] = True
+            # 批次变化（含改回旧批次）计一次换接线批次。
+            for endpoint, batch in current_batches.items():
+                previous = entry["batches"].get(endpoint)
+                if previous is not None and batch is not None and batch != previous:
+                    entry["version"] += 1
+                    entry["batch_ever_changed"] = True
+                if batch is not None:
+                    entry["batches"][endpoint] = batch
+            entry["last_active"] = lk.active
+            entry["updated_at"] = now_iso
+
+    # ----- 凭证签发与到达确认 -------------------------------------------------
+
+    def _issue_receipt(
+        self,
+        frame_record: dict[str, Any],
+        chosen: LinkInfo,
+        history: dict[str, Any],
+    ) -> dict[str, Any]:
+        """为一帧成功转发签发送达凭证，并固化发帧瞬间的历史基线。"""
+        self._receipt_seq += 1
+        token = f"rcp-{self._epoch}-{self._receipt_seq:08d}-{uuid.uuid4().hex[:16]}"
+        receipt: dict[str, Any] = {
+            "token": token,
+            "epoch": self._epoch,
+            "attempt_seq": frame_record["attempt_seq"],
+            "frame_id": frame_record["frame_id"],
+            "flow_id": frame_record["flow_id"],
+            "link_id": chosen.link_id,
+            "issued_at": frame_record["at"],
+            "status": "pending",
+            # 发帧瞬间的历史基线：只统计“发出之后”新发生的失效/换批。
+            "baseline": {
+                "version": history["version"],
+                "ever_inactive": bool(history["ever_inactive"]),
+                "batch_ever_changed": bool(history["batch_ever_changed"]),
+                "batches": dict(history["batches"]),
+            },
+            "selected": self._selected_view(chosen),
+            "result": None,
+            "result_reasons": [],
+            "result_recorded_at": None,
+            "confirm_count": 0,
+            "first_result_view": None,
+        }
+        self._receipts[token] = receipt
+        if len(self._receipts) > self.MAX_RECEIPTS:
+            # 极端积压下按 FIFO 淘汰最老凭证；正常演练量（<= 发帧审计 200）不会触发。
+            oldest = next(iter(self._receipts))
+            del self._receipts[oldest]
+        return receipt
+
+    @staticmethod
+    def _receipt_public_view(receipt: dict[str, Any], repeat: bool) -> dict[str, Any]:
+        return {
+            "token": receipt["token"],
+            "epoch": receipt["epoch"],
+            "status": receipt["status"],
+            "outcome": receipt["result"],
+            "frame_id": receipt["frame_id"],
+            "flow_id": receipt["flow_id"],
+            "link_id": receipt["link_id"],
+            "selected": receipt["selected"],
+            "issued_at": receipt["issued_at"],
+            "confirmed_at": receipt["result_recorded_at"],
+            "reasons": list(receipt["result_reasons"]),
+            "repeat": repeat,
+            "confirm_count": receipt["confirm_count"],
+        }
+
+    def confirm_arrival(self, token: str) -> dict[str, Any]:
+        """接收端持凭证确认到达：判定 delivered/lost；重复提交返回首次结果。"""
+        token = (token or "").strip()
+        if not token:
+            raise ValueError("凭证 token 不能为空")
+
+        with self._lock:
+            receipt = self._receipts.get(token)
+            if receipt is None:
+                # token 自带签发轮次前缀 rcp-<epoch>-...，可区分“从未签发”与“重置失效”。
+                prefix = token.split("-", 2)
+                if (
+                    len(prefix) == 3
+                    and prefix[0] == "rcp"
+                    and prefix[1].isdigit()
+                    and int(prefix[1]) < self._epoch
+                ):
+                    raise LookupError(
+                        f"{REASON_RECEIPT_EXPIRED}: 凭证 {token} 属于第 {prefix[1]} 轮演练，"
+                        f"当前为第 {self._epoch} 轮；重置后旧凭证一律失效"
+                    )
+                raise LookupError(f"{REASON_RECEIPT_UNKNOWN}: 本轮（第 {self._epoch} 轮）未签发过凭证 {token}")
+
+            # 重复提交：原样返回首次判定结果，只累加提交次数。
+            if receipt["result"] is not None:
+                receipt["confirm_count"] += 1
+                view = self._receipt_public_view(receipt, repeat=True)
+                self._log_event(
+                    "arrival_repeated",
+                    {"token": token, "outcome": receipt["result"], "confirm_count": receipt["confirm_count"]},
+                )
+                return view
+
+            # 首次确认：先把当前链路状态刷新进历史，再与发帧基线比较。
+            self._update_link_history(self.compute_links())
+            history = self._link_history.get(receipt["link_id"])
+            reasons: list[str] = []
+            lost = False
+
+            if history is None or not history["baseline_established"]:
+                # 理论上不会发生：凭证只可能针对已建立活动基线的链路签发。
+                lost = True
+                reasons.append(f"{REASON_LINK_WAS_INACTIVE}: 原成员链路 {receipt['link_id']} 已无活动基线")
+            else:
+                # 状态代次不同 => 发出之后至少发生过一次失效跳变或批次变化。
+                version_delta = history["version"] - receipt["baseline"]["version"]
+                inactive_delta = history["ever_inactive"] and not receipt["baseline"]["ever_inactive"]
+                batch_delta = history["batch_ever_changed"] and not receipt["baseline"]["batch_ever_changed"]
+                if not batch_delta:
+                    # 兜底：直接比对发帧基线批次与当前各端点批次（覆盖改回同批次的情形）。
+                    batch_delta = any(
+                        history["batches"].get(ep) != base_batch
+                        for ep, base_batch in receipt["baseline"]["batches"].items()
+                        if history["batches"].get(ep) is not None
+                    )
+                if version_delta > 0 or inactive_delta:
+                    lost = True
+                    reasons.append(
+                        f"{REASON_LINK_WAS_INACTIVE}: 发帧后原成员 {receipt['link_id']} 曾失效过一次"
+                        "（互指破坏/批次不一致/任一端未就绪，含批量上报中的短暂失效），"
+                        "即使确认时接线已恢复仍判丢失"
+                    )
+                if batch_delta:
+                    lost = True
+                    reasons.append(
+                        f"{REASON_BATCH_CHANGED}: 发帧后原成员两端至少一个端口的接线批次发生过变化"
+                        f"（发帧基线 {receipt['baseline']['batches']} → 当前 {history['batches']}）"
+                    )
+
+            result = OUTCOME_LOST if lost else OUTCOME_DELIVERED
+            now_iso = to_iso(utcnow())
+            receipt["result"] = result
+            receipt["status"] = result
+            receipt["result_reasons"] = reasons
+            receipt["result_recorded_at"] = now_iso
+            receipt["confirm_count"] = 1
+            view = self._receipt_public_view(receipt, repeat=False)
+            receipt["first_result_view"] = view
+            self._log_event(
+                "arrival_confirmed",
+                {
+                    "token": token,
+                    "frame_id": receipt["frame_id"],
+                    "flow_id": receipt["flow_id"],
+                    "link_id": receipt["link_id"],
+                    "outcome": result,
+                    "reasons": reasons,
+                },
+            )
+            return view
+
+    def list_receipts(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            tokens = list(self._receipts)[-limit:] if limit and limit > 0 else list(self._receipts)
+            return [self._receipt_public_view(self._receipts[t], repeat=False) for t in reversed(tokens)]
+
+    def get_receipt(self, token: str) -> dict[str, Any] | None:
+        with self._lock:
+            receipt = self._receipts.get(token)
+            return self._receipt_public_view(receipt, repeat=False) if receipt is not None else None
+
     # ----- 配置 -------------------------------------------------------------
 
     def get_config(self) -> dict[str, Any]:
@@ -241,6 +494,7 @@ class LagService:
                 "group_id": self.group_id,
                 "min_active_links": self.min_active_links,
                 "default_min_active_links": self.default_min_active_links,
+                "epoch": self._epoch,
             }
 
     def set_threshold(self, min_active_links: int) -> dict[str, Any]:
@@ -312,6 +566,9 @@ class LagService:
 
             replaced = old is not None
             self._reports[key] = report
+            # 报告采纳后立即刷新链路历史：批量上报中的短暂失效也会被累计记录；
+            # 未生效的乱序旧报告在上方提前返回，不会到达这里，因此不影响判定。
+            self._update_link_history(self.compute_links())
             self._log_event(
                 "report_accepted",
                 {
@@ -429,6 +686,7 @@ class LagService:
             active = [lk for lk in links if lk.active]
             return {
                 "group_id": self.group_id,
+                "epoch": self._epoch,
                 "min_active_links": self.min_active_links,
                 "active_count": len(active),
                 "candidate_count": len(links),
@@ -478,6 +736,8 @@ class LagService:
             links = self.compute_links()
             active = sorted((lk for lk in links if lk.active), key=lambda lk: lk.link_id)
             active_by_id = {lk.link_id: lk for lk in active}
+            # 发帧前先固化一次链路历史，保证凭证基线反映发帧瞬间的真实状态。
+            self._update_link_history(links)
 
             now = utcnow()
             self._frame_seq += 1
@@ -508,6 +768,7 @@ class LagService:
                     "selection": None,
                     "selected": None,
                     "pin": None,
+                    "receipt": None,
                 }
                 self._append_frame(record)
                 self._log_event(
@@ -532,6 +793,7 @@ class LagService:
                     "selection": None,
                     "selected": None,
                     "pin": None,
+                    "receipt": None,
                 }
                 self._append_frame(record)
                 self._log_event(
@@ -612,7 +874,7 @@ class LagService:
                 "reason": None,
                 "message": (
                     f"帧 {actual_frame_id} 已按流 {flow_id} 沿活动链路 {chosen.link_id} 转发"
-                    f"（选线方式：{selection}）"
+                    f"（选线方式：{selection}）；响应已附送达凭证，接收端可凭 token 调用到达确认 API"
                 ),
                 "selection": selection,
                 "old_link_id": old_link_id,
@@ -622,6 +884,16 @@ class LagService:
                     "pinned_link_id": flow.pinned_link_id,
                     "use_count": flow.use_count,
                 },
+            }
+            # 成功发帧才签发凭证；历史条目在方法开头已刷新，必存在。
+            receipt = self._issue_receipt(record, chosen, self._link_history[chosen.link_id])
+            record["receipt"] = {
+                "token": receipt["token"],
+                "epoch": receipt["epoch"],
+                "status": receipt["status"],
+                "confirm_endpoint": f"/api/receipts/{receipt['token']}/arrival",
+                "issued_at": receipt["issued_at"],
+                "link_id": receipt["link_id"],
             }
             self._append_frame(record)
             self._log_event(
@@ -661,14 +933,32 @@ class LagService:
             return list(reversed(items))
 
     def reset(self) -> dict[str, Any]:
-        """清空演练状态并把门槛恢复为进程启动时的默认值。"""
+        """清空演练状态并把门槛恢复为进程启动时的默认值。
+
+        重置即开启新一轮演练：轮次号 +1，旧凭证全部失效，链路历史与凭证库清空。
+        """
         with self._lock:
+            previous_epoch = self._epoch
             self._reports.clear()
             self._flows.clear()
             self._events.clear()
             self._frames.clear()
+            self._link_history.clear()
+            self._receipts.clear()
             self._report_seq = 0
             self._frame_seq = 0
+            self._receipt_seq = 0
+            self._epoch += 1
             self.min_active_links = self.default_min_active_links
-            self._log_event("state_reset", {"min_active_links": self.min_active_links})
+            self._log_event(
+                "state_reset",
+                {"previous_epoch": previous_epoch, "epoch": self._epoch,
+                 "min_active_links": self.min_active_links},
+            )
             return self.status()
+
+    def list_link_history(self) -> list[dict[str, Any]]:
+        """查看各链路的累计中断/换批历史（供在途帧判定与演示核对）。"""
+        with self._lock:
+            return [dict(self._link_history[k], batches=dict(self._link_history[k]["batches"]))
+                    for k in sorted(self._link_history)]

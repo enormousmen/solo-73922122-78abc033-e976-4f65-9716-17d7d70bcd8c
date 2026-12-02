@@ -156,5 +156,148 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/flows/does-not-exist").status_code, 404)
 
 
+def _pair_payload(client, eth: str, batch: str = "B1", ready: bool = True,
+                  minute: int = 5) -> None:
+    for dev, peer in (("SW-A", "SW-B"), ("SW-B", "SW-A")):
+        client.post("/api/reports", json={
+            "device": dev, "port": eth,
+            "sampled_at": f"2026-12-02T10:{minute:02d}:00+08:00",
+            "peer_port": {"device": peer, "port": eth},
+            "batch": batch, "ready": ready})
+
+
+class ReceiptApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        self.client.post("/api/reset")
+        self.client.put("/api/config", json={"min_active_links": 2})
+        _pair_payload(self.client, "Eth1")
+        _pair_payload(self.client, "Eth2", minute=6)
+
+    def _send(self, flow_id="flow-rcp", frame_id="frame-1"):
+        r = self.client.post(f"/api/flows/{flow_id}/send", json={"frame_id": frame_id})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def test_forward_response_contains_receipt_and_confirm_delivered(self):
+        body = self._send()
+        self.assertIn("receipt", body)
+        token = body["receipt"]["token"]
+        self.assertRegex(token, r"^rcp-\d+-\d{8}-[0-9a-f]{16}$")
+        self.assertEqual(body["receipt"]["status"], "pending")
+        # 无中断 -> delivered
+        r = self.client.post(f"/api/receipts/{token}/arrival")
+        self.assertEqual(r.status_code, 200, r.text)
+        view = r.json()
+        self.assertEqual(view["outcome"], "delivered")
+        self.assertFalse(view["repeat"])
+        self.assertEqual(view["frame_id"], "frame-1")
+        # GET 状态查询
+        r = self.client.get(f"/api/receipts/{token}")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "delivered")
+        # 列表
+        r = self.client.get("/api/receipts")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["count"], 1)
+
+    def test_flap_then_recover_reports_lost_even_when_active_again(self):
+        body = self._send(frame_id="frame-flap")
+        token = body["receipt"]["token"]
+        eth = body["selected"]["selected_ports"]["SW-A"]
+        # 失效
+        self.client.post("/api/reports", json={
+            "device": "SW-A", "port": eth, "sampled_at": "2026-12-02T10:20:00+08:00",
+            "peer_port": {"device": "SW-B", "port": eth}, "batch": "B1", "ready": False})
+        # 恢复
+        self.client.post("/api/reports", json={
+            "device": "SW-A", "port": eth, "sampled_at": "2026-12-02T10:30:00+08:00",
+            "peer_port": {"device": "SW-B", "port": eth}, "batch": "B1", "ready": True})
+        status = self.client.get("/api/status").json()
+        self.assertEqual(status["active_count"], 2)  # 确认时接线已恢复
+        r = self.client.post(f"/api/receipts/{token}/arrival")
+        view = r.json()
+        self.assertEqual(view["outcome"], "lost")
+        self.assertTrue(any("member_became_inactive" in x for x in view["reasons"]))
+
+    def test_brief_flap_in_batch_report_is_lost(self):
+        body = self._send(frame_id="frame-batch")
+        token = body["receipt"]["token"]
+        eth = body["selected"]["selected_ports"]["SW-A"]
+        r = self.client.post("/api/reports/batch", json={"reports": [
+            {"device": "SW-A", "port": eth, "sampled_at": "2026-12-02T11:00:00+08:00",
+             "peer_port": f"SW-B:{eth}", "batch": "B1", "ready": False},
+            {"device": "SW-A", "port": eth, "sampled_at": "2026-12-02T11:05:00+08:00",
+             "peer_port": f"SW-B:{eth}", "batch": "B1", "ready": True},
+        ]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["applied"], 2)
+        view = self.client.post(f"/api/receipts/{token}/arrival").json()
+        self.assertEqual(view["outcome"], "lost")
+
+    def test_stale_report_in_batch_does_not_lose_frame(self):
+        body = self._send(frame_id="frame-stale")
+        token = body["receipt"]["token"]
+        eth = body["selected"]["selected_ports"]["SW-A"]
+        r = self.client.post("/api/reports/batch", json={"reports": [
+            # 旧采样、未就绪 -> 应被忽略
+            {"device": "SW-A", "port": eth, "sampled_at": "2026-12-02T09:00:00+08:00",
+             "peer_port": f"SW-B:{eth}", "batch": "B-OLD", "ready": False},
+        ]})
+        self.assertEqual(r.json()["ignored_stale"], 1)
+        view = self.client.post(f"/api/receipts/{token}/arrival").json()
+        self.assertEqual(view["outcome"], "delivered")
+
+    def test_threshold_drop_keeps_inflight_deliverable_but_blocks_new_send(self):
+        body = self._send(frame_id="frame-inflight")
+        token = body["receipt"]["token"]
+        self.client.put("/api/config", json={"min_active_links": 3})
+        blocked = self.client.post("/api/flows/flow-new/send", json={}).json()
+        self.assertEqual(blocked["outcome"], "rejected")
+        self.assertIsNone(blocked["receipt"])
+        view = self.client.post(f"/api/receipts/{token}/arrival").json()
+        self.assertEqual(view["outcome"], "delivered")
+
+    def test_repeat_confirm_returns_first_result(self):
+        body = self._send(frame_id="frame-repeat")
+        token = body["receipt"]["token"]
+        first = self.client.post(f"/api/receipts/{token}/arrival").json()
+        second = self.client.post(f"/api/receipts/{token}/arrival").json()
+        self.assertEqual(second["outcome"], first["outcome"])
+        self.assertTrue(second["repeat"])
+        self.assertEqual(second["confirm_count"], 2)
+
+    def test_unknown_expired_and_malformed_tokens(self):
+        # 格式合法但本轮未签发（前缀轮次号大于当前轮次）-> 404
+        r = self.client.post("/api/receipts/rcp-999-00000099-0123456789abcdef/arrival")
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("RECEIPT_UNKNOWN", r.json()["detail"])
+        # 格式不合法 -> 422
+        r = self.client.post("/api/receipts/not-a-token/arrival")
+        self.assertEqual(r.status_code, 422)
+        # 重置后旧凭证 -> 410 expired
+        body = self._send(frame_id="frame-old")
+        token = body["receipt"]["token"]
+        self.client.post("/api/reset")
+        r = self.client.post(f"/api/receipts/{token}/arrival")
+        self.assertEqual(r.status_code, 410)
+        self.assertIn("RECEIPT_EXPIRED", r.json()["detail"])
+
+    def test_link_history_endpoint(self):
+        body = self._send(frame_id="frame-h")
+        eth = body["selected"]["selected_ports"]["SW-A"]
+        self.client.post("/api/reports", json={
+            "device": "SW-A", "port": eth, "sampled_at": "2026-12-02T10:20:00+08:00",
+            "peer_port": {"device": "SW-B", "port": eth}, "batch": "B1", "ready": False})
+        r = self.client.get("/api/link-history")
+        self.assertEqual(r.status_code, 200)
+        entries = {e["link_id"]: e for e in r.json()["link_history"]}
+        self.assertGreaterEqual(entries[body["selected"]["link_id"]]["version"], 1)
+        self.assertTrue(entries[body["selected"]["link_id"]]["ever_inactive"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
