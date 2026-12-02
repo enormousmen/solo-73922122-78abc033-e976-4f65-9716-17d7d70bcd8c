@@ -1,0 +1,2316 @@
+聚合链路恢复演练演示  BASE_URL=http://127.0.0.1:8012
+
+--> GET /healthz
+<-- 200
+{
+  "status": "ok",
+  "service": "lag-drill",
+  "version": "1.0.0",
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_link_count": 0,
+  "forwarding_ready": false
+}
+  [PASS] 健康检查返回 ok  -> 0
+
+======================================================================================
+  步骤 0｜重置演练状态，设置活动链路门槛 = 2
+======================================================================================
+
+--> POST /api/reset
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 0,
+  "candidate_count": 0,
+  "forwarding_ready": false,
+  "links": [],
+  "generated_at": "2026-12-02T02:27:27.610765Z"
+}
+
+--> PUT /api/config
+{
+  "min_active_links": 2
+}
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "default_min_active_links": 2
+}
+  [PASS] 门槛已设置为 2  -> {"group_id": "LAG-1", "min_active_links": 2, "default_min_active_links": 2}
+
+======================================================================================
+  步骤 1｜报告乱序：较新采样先到，较旧采样后到必须被忽略
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth1",
+  "sampled_at": "2026-12-02T10:05:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth1"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth1 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-A:Eth1",
+  "seq": 1,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:05:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 1,
+    "received_at": "2026-12-02T02:27:27.618449Z"
+  },
+  "previous": null
+}
+  [PASS] 10:05 报告被采纳  -> 端口 SW-A:Eth1 的报告已采用为最新报告（该端口首条报告）
+  [PASS] 生效报告采样时刻为 02:05Z(=北京10:05)  -> 2026-12-02T02:05:00Z
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth1",
+  "sampled_at": "2026-12-02T09:00:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth1"
+  },
+  "batch": "BATCH-OLD",
+  "ready": false
+}
+<-- 200
+{
+  "applied": false,
+  "reason": "older_sampled_at",
+  "message": "端口 SW-A:Eth1 已有采样时刻 2026-12-02T02:05:00Z 的更新报告（序号 1）；本次报告采样时刻为 2026-12-02T01:00:00Z，属于乱序/迟到的旧报告，已忽略",
+  "port": "SW-A:Eth1",
+  "seq": 2,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:05:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 1,
+    "received_at": "2026-12-02T02:27:27.618449Z"
+  }
+}
+  [PASS] 09:00 迟到旧报告被拒绝采纳  -> older_sampled_at
+  [PASS] 拒绝原因码为 older_sampled_at
+  [PASS] 生效报告仍是 10:05 / BATCH-A / ready=true  -> {"device": "SW-A", "port": "Eth1", "sampled_at": "2026-12-02T02:05:00Z", "peer_port": {"device": "SW-B", "port": "Eth1"}, "peer_port_ref": "SW-B:Eth1", "batch": "BATCH-20261202-A", "ready": true, "seq": 1, "received_at": "2026-12-02T02:27:27.618449Z"}
+
+--> GET /api/ports
+<-- 200
+{
+  "count": 1,
+  "ports": [
+    {
+      "device": "SW-A",
+      "port": "Eth1",
+      "sampled_at": "2026-12-02T02:05:00Z",
+      "peer_port": {
+        "device": "SW-B",
+        "port": "Eth1"
+      },
+      "peer_port_ref": "SW-B:Eth1",
+      "batch": "BATCH-20261202-A",
+      "ready": true,
+      "seq": 1,
+      "received_at": "2026-12-02T02:27:27.618449Z"
+    }
+  ]
+}
+  [PASS] GET /api/ports 中 A:Eth1 以较新报告为准  -> {"device": "SW-A", "port": "Eth1", "sampled_at": "2026-12-02T02:05:00Z", "peer_port": {"device": "SW-B", "port": "Eth1"}, "peer_port_ref": "SW-B:Eth1", "batch": "BATCH-20261202-A", "ready": true, "seq": 1, "received_at": "2026-12-02T02:27:27.618449Z"}
+
+======================================================================================
+  步骤 2｜逐端口上报：只有 Eth1 达到活动条件（活动数 = 1 < 门槛 2）
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth1",
+  "sampled_at": "2026-12-02T10:05:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth1"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth1 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-B:Eth1",
+  "seq": 3,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:05:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-A:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 3,
+    "received_at": "2026-12-02T02:27:27.623765Z"
+  },
+  "previous": null
+}
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth2",
+  "sampled_at": "2026-12-02T10:06:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth2"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth2 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-A:Eth2",
+  "seq": 4,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:06:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-B:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 4,
+    "received_at": "2026-12-02T02:27:27.625455Z"
+  },
+  "previous": null
+}
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth2",
+  "sampled_at": "2026-12-02T10:06:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth2"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": false
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth2 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-B:Eth2",
+  "seq": 5,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:06:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-A:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 5,
+    "received_at": "2026-12-02T02:27:27.627042Z"
+  },
+  "previous": null
+}
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth3",
+  "sampled_at": "2026-12-02T10:07:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth3"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth3 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-A:Eth3",
+  "seq": 6,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:07:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 6,
+    "received_at": "2026-12-02T02:27:27.628596Z"
+  },
+  "previous": null
+}
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth3",
+  "sampled_at": "2026-12-02T10:07:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth3"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth3 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-B:Eth3",
+  "seq": 7,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:07:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-A:Eth3",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 7,
+    "received_at": "2026-12-02T02:27:27.630219Z"
+  },
+  "previous": null
+}
+
+--> GET /api/status
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 1,
+  "candidate_count": 3,
+  "forwarding_ready": false,
+  "links": [
+    {
+      "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-B:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 1,
+            "received_at": "2026-12-02T02:27:27.618449Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-A:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 3,
+            "received_at": "2026-12-02T02:27:27.623765Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth2 <-> SW-B:Eth2",
+      "active": false,
+      "mutual": true,
+      "batch_match": true,
+      "ready": false,
+      "reasons": [
+        "port_not_ready: SW-B:Eth2 就绪状态为 false"
+      ],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:06:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-B:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 4,
+            "received_at": "2026-12-02T02:27:27.625455Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:06:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-A:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": false,
+            "seq": 5,
+            "received_at": "2026-12-02T02:27:27.627042Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "active": false,
+      "mutual": true,
+      "batch_match": false,
+      "ready": true,
+      "reasons": [
+        "batch_mismatch: SW-A:Eth3 批次=BATCH-20261202-B；SW-B:Eth3 批次=BATCH-20261202-A"
+      ],
+      "batch": null,
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:07:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-B:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 6,
+            "received_at": "2026-12-02T02:27:27.628596Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:07:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-A:Eth3",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 7,
+            "received_at": "2026-12-02T02:27:27.630219Z"
+          }
+        }
+      ]
+    }
+  ],
+  "generated_at": "2026-12-02T02:27:27.631863Z"
+}
+  [PASS] 当前活动链路数 = 1  -> active_count=1
+  [PASS] 未达门槛 forwarding_ready=false
+  [PASS] Eth1 两端互指/同批次/都就绪 -> active
+  [PASS] Eth2 因对端未就绪 -> inactive(port_not_ready)  -> port_not_ready: SW-B:Eth2 就绪状态为 false
+  [PASS] Eth3 因接线批次不同 -> inactive(batch_mismatch)  -> batch_mismatch: SW-A:Eth3 批次=BATCH-20261202-B；SW-B:Eth3 批次=BATCH-20261202-A
+
+======================================================================================
+  步骤 3｜门槛不足：flow-demo-001 发帧被拒，返回拒发原因
+======================================================================================
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-reject-0001",
+  "note": "接线恢复前的演练帧"
+}
+<-- 200
+{
+  "attempt_seq": 1,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-reject-0001",
+  "note": "接线恢复前的演练帧",
+  "at": "2026-12-02T02:27:27.634434Z",
+  "min_active_links": 2,
+  "active_link_count": 1,
+  "outcome": "rejected",
+  "reason": "INSUFFICIENT_ACTIVE_LINKS",
+  "message": "当前活动链路 1 条，低于设定门槛 2 条，按演练规则拒绝发帧；请先恢复足够的活动成员链路",
+  "selection": null,
+  "selected": null,
+  "pin": null
+}
+  [PASS] 发送结果 outcome=rejected  -> rejected
+  [PASS] 拒发原因 INSUFFICIENT_ACTIVE_LINKS  -> INSUFFICIENT_ACTIVE_LINKS
+  [PASS] 拒发响应带回活动数 1 / 门槛 2  -> 1/2
+  [PASS] 拒发时不返回选中端口
+
+======================================================================================
+  步骤 4｜恢复接线：更新就绪/批次报告并补齐 Eth4，活动链路回到 4 条
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth2",
+  "sampled_at": "2026-12-02T10:10:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth2"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth2 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-B:Eth2",
+  "seq": 8,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:10:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-A:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 8,
+    "received_at": "2026-12-02T02:27:27.636099Z"
+  },
+  "previous": {
+    "device": "SW-B",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:06:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-A:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 5,
+    "received_at": "2026-12-02T02:27:27.627042Z"
+  }
+}
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth3",
+  "sampled_at": "2026-12-02T10:11:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth3"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth3 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-B:Eth3",
+  "seq": 9,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:11:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-A:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 9,
+    "received_at": "2026-12-02T02:27:27.637697Z"
+  },
+  "previous": {
+    "device": "SW-B",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:07:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-A:Eth3",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 7,
+    "received_at": "2026-12-02T02:27:27.630219Z"
+  }
+}
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth4",
+  "sampled_at": "2026-12-02T10:12:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth4"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth4 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-A:Eth4",
+  "seq": 10,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth4",
+    "sampled_at": "2026-12-02T02:12:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth4"
+    },
+    "peer_port_ref": "SW-B:Eth4",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 10,
+    "received_at": "2026-12-02T02:27:27.639343Z"
+  },
+  "previous": null
+}
+
+--> POST /api/reports
+{
+  "device": "SW-B",
+  "port": "Eth4",
+  "sampled_at": "2026-12-02T10:12:00+08:00",
+  "peer_port": {
+    "device": "SW-A",
+    "port": "Eth4"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-B:Eth4 的报告已采用为最新报告（该端口首条报告）",
+  "port": "SW-B:Eth4",
+  "seq": 11,
+  "stored": {
+    "device": "SW-B",
+    "port": "Eth4",
+    "sampled_at": "2026-12-02T02:12:00Z",
+    "peer_port": {
+      "device": "SW-A",
+      "port": "Eth4"
+    },
+    "peer_port_ref": "SW-A:Eth4",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 11,
+    "received_at": "2026-12-02T02:27:27.640856Z"
+  },
+  "previous": null
+}
+
+--> GET /api/status
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 4,
+  "candidate_count": 4,
+  "forwarding_ready": true,
+  "links": [
+    {
+      "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-B:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 1,
+            "received_at": "2026-12-02T02:27:27.618449Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-A:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 3,
+            "received_at": "2026-12-02T02:27:27.623765Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth2 <-> SW-B:Eth2",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:06:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-B:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 4,
+            "received_at": "2026-12-02T02:27:27.625455Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:10:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-A:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 8,
+            "received_at": "2026-12-02T02:27:27.636099Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:07:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-B:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 6,
+            "received_at": "2026-12-02T02:27:27.628596Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:11:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-A:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 9,
+            "received_at": "2026-12-02T02:27:27.637697Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-B:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 10,
+            "received_at": "2026-12-02T02:27:27.639343Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-A:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 11,
+            "received_at": "2026-12-02T02:27:27.640856Z"
+          }
+        }
+      ]
+    }
+  ],
+  "generated_at": "2026-12-02T02:27:27.642445Z"
+}
+  [PASS] 恢复后活动链路数 = 4  -> active_count=4
+  [PASS] 达到门槛 forwarding_ready=true
+  [PASS] SW-A:Eth1 <-> SW-B:Eth1 为活动链路
+  [PASS] SW-A:Eth2 <-> SW-B:Eth2 为活动链路
+  [PASS] SW-A:Eth3 <-> SW-B:Eth3 为活动链路
+  [PASS] SW-A:Eth4 <-> SW-B:Eth4 为活动链路
+
+======================================================================================
+  步骤 5｜恢复转发：按流标识选线，返回两端实际选中端口；旧流粘性
+======================================================================================
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-ok-0001"
+}
+<-- 200
+{
+  "attempt_seq": 2,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-ok-0001",
+  "note": null,
+  "at": "2026-12-02T02:27:27.644931Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-ok-0001 已按流 flow-demo-001 沿活动链路 SW-A:Eth1 <-> SW-B:Eth1 转发（选线方式：new）",
+  "selection": "new",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth1"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth1"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth1",
+      "SW-B": "Eth1"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-001",
+    "pinned_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "use_count": 1
+  }
+}
+  [PASS] flow-demo-001 首次发送 forwarded  -> 帧 frame-ok-0001 已按流 flow-demo-001 沿活动链路 SW-A:Eth1 <-> SW-B:Eth1 转发（选线方式：new）
+  [PASS] 首次选线方式 selection=new  -> new
+  [PASS] 返回两端实际端口 SW-A:Eth1 / SW-B:Eth1  -> {"SW-A": "Eth1", "SW-B": "Eth1"}
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-ok-0002"
+}
+<-- 200
+{
+  "attempt_seq": 3,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-ok-0002",
+  "note": null,
+  "at": "2026-12-02T02:27:27.646801Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-ok-0002 已按流 flow-demo-001 沿活动链路 SW-A:Eth1 <-> SW-B:Eth1 转发（选线方式：sticky）",
+  "selection": "sticky",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth1"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth1"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth1",
+      "SW-B": "Eth1"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-001",
+    "pinned_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "use_count": 2
+  }
+}
+  [PASS] 同一流再次发送沿用原成员 selection=sticky  -> sticky
+  [PASS] 粘性绑定链路不变  -> SW-A:Eth1 <-> SW-B:Eth1 == SW-A:Eth1 <-> SW-B:Eth1
+
+--> POST /api/flows/flow-demo-002/send
+{
+  "frame_id": "frame-ok-0003"
+}
+<-- 200
+{
+  "attempt_seq": 4,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-002",
+  "frame_id": "frame-ok-0003",
+  "note": null,
+  "at": "2026-12-02T02:27:27.648524Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-ok-0003 已按流 flow-demo-002 沿活动链路 SW-A:Eth1 <-> SW-B:Eth1 转发（选线方式：new）",
+  "selection": "new",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth1"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth1"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth1",
+      "SW-B": "Eth1"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-002",
+    "pinned_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "use_count": 1
+  }
+}
+  [PASS] flow-demo-002 转发成功并返回两端端口  -> {"link_id": "SW-A:Eth1 <-> SW-B:Eth1", "batch": "BATCH-20261202-A", "endpoints": [{"device": "SW-A", "port": "Eth1"}, {"device": "SW-B", "port": "Eth1"}], "selected_ports": {"SW-A": "Eth1", "SW-B": "Eth1"}}
+
+======================================================================================
+  步骤 6｜成员失效换线：把 flow-demo-001 绑定的 Eth1 置为未就绪
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth1",
+  "sampled_at": "2026-12-02T10:20:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth1"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": false
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth1 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth1",
+  "seq": 12,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:20:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 12,
+    "received_at": "2026-12-02T02:27:27.650376Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:05:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 1,
+    "received_at": "2026-12-02T02:27:27.618449Z"
+  }
+}
+
+--> GET /api/status
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 3,
+  "candidate_count": 4,
+  "forwarding_ready": true,
+  "links": [
+    {
+      "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "active": false,
+      "mutual": true,
+      "batch_match": true,
+      "ready": false,
+      "reasons": [
+        "port_not_ready: SW-A:Eth1 就绪状态为 false"
+      ],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:20:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-B:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": false,
+            "seq": 12,
+            "received_at": "2026-12-02T02:27:27.650376Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-A:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 3,
+            "received_at": "2026-12-02T02:27:27.623765Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth2 <-> SW-B:Eth2",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:06:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-B:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 4,
+            "received_at": "2026-12-02T02:27:27.625455Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:10:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-A:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 8,
+            "received_at": "2026-12-02T02:27:27.636099Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:07:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-B:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 6,
+            "received_at": "2026-12-02T02:27:27.628596Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:11:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-A:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 9,
+            "received_at": "2026-12-02T02:27:27.637697Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-B:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 10,
+            "received_at": "2026-12-02T02:27:27.639343Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-A:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 11,
+            "received_at": "2026-12-02T02:27:27.640856Z"
+          }
+        }
+      ]
+    }
+  ],
+  "generated_at": "2026-12-02T02:27:27.651997Z"
+}
+  [PASS] Eth1 成员失效后活动数 = 3（Eth2/3/4）  -> active_count=3
+  [PASS] Eth1 链路变为 inactive(port_not_ready)  -> port_not_ready: SW-A:Eth1 就绪状态为 false
+  [PASS] 门槛仍满足（3 >= 2），闸门放行
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-failover-001"
+}
+<-- 200
+{
+  "attempt_seq": 5,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-failover-001",
+  "note": null,
+  "at": "2026-12-02T02:27:27.654455Z",
+  "min_active_links": 2,
+  "active_link_count": 3,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-failover-001 已按流 flow-demo-001 沿活动链路 SW-A:Eth4 <-> SW-B:Eth4 转发（选线方式：reassigned）",
+  "selection": "reassigned",
+  "old_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+  "selected": {
+    "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "batch": "BATCH-20261202-B",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth4"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth4"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth4",
+      "SW-B": "Eth4"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-001",
+    "pinned_link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "use_count": 3
+  }
+}
+  [PASS] 失去成员后再次发送仍可转发  -> 帧 frame-failover-001 已按流 flow-demo-001 沿活动链路 SW-A:Eth4 <-> SW-B:Eth4 转发（选线方式：reassigned）
+  [PASS] 换线方式 selection=reassigned  -> reassigned
+  [PASS] 旧成员为 Eth1，新成员不是 Eth1  -> old=SW-A:Eth1 <-> SW-B:Eth1 new=SW-A:Eth4 <-> SW-B:Eth4
+  [PASS] 按流哈希在剩余活动链路中改选到 Eth4（flow-demo-001 mod3）  -> actual=SW-A:Eth4 <-> SW-B:Eth4
+  [PASS] 响应两端端口为 SW-A:Eth4 / SW-B:Eth4  -> {"SW-A": "Eth4", "SW-B": "Eth4"}
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-failover-002"
+}
+<-- 200
+{
+  "attempt_seq": 6,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-failover-002",
+  "note": null,
+  "at": "2026-12-02T02:27:27.656217Z",
+  "min_active_links": 2,
+  "active_link_count": 3,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-failover-002 已按流 flow-demo-001 沿活动链路 SW-A:Eth4 <-> SW-B:Eth4 转发（选线方式：sticky）",
+  "selection": "sticky",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "batch": "BATCH-20261202-B",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth4"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth4"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth4",
+      "SW-B": "Eth4"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-001",
+    "pinned_link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "use_count": 4
+  }
+}
+  [PASS] 换线后的新成员继续粘性 selection=sticky 且链路为 Eth4  -> selection=sticky link=SW-A:Eth4 <-> SW-B:Eth4
+  [PASS] 流详情中记录了 pin_reassigned 换线历史  -> [{"at": "2026-12-02T02:27:27.654455Z", "type": "pin_reassigned", "reason": "pinned_member_no_longer_active", "old_link_id": "SW-A:Eth1 <-> SW-B:Eth1", "new_link_id": "SW-A:Eth4 <-> SW-B:Eth4"}]
+
+======================================================================================
+  步骤 7｜再次跌破门槛：Eth2、Eth3 相继未就绪，活动数降到 1，发帧再被拒
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth2",
+  "sampled_at": "2026-12-02T10:21:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth2"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": false
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth2 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth2",
+  "seq": 13,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:21:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-B:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 13,
+    "received_at": "2026-12-02T02:27:27.659426Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:06:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-B:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 4,
+    "received_at": "2026-12-02T02:27:27.625455Z"
+  }
+}
+  [PASS] Eth2 失效后活动数 = 2（恰好等于门槛，仍放行）  -> active_count=2
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth3",
+  "sampled_at": "2026-12-02T10:22:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth3"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": false
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth3 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth3",
+  "seq": 14,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:22:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": false,
+    "seq": 14,
+    "received_at": "2026-12-02T02:27:27.662782Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:07:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 6,
+    "received_at": "2026-12-02T02:27:27.628596Z"
+  }
+}
+
+--> GET /api/status
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 1,
+  "candidate_count": 4,
+  "forwarding_ready": false,
+  "links": [
+    {
+      "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "active": false,
+      "mutual": true,
+      "batch_match": true,
+      "ready": false,
+      "reasons": [
+        "port_not_ready: SW-A:Eth1 就绪状态为 false"
+      ],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:20:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-B:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": false,
+            "seq": 12,
+            "received_at": "2026-12-02T02:27:27.650376Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-A:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 3,
+            "received_at": "2026-12-02T02:27:27.623765Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth2 <-> SW-B:Eth2",
+      "active": false,
+      "mutual": true,
+      "batch_match": true,
+      "ready": false,
+      "reasons": [
+        "port_not_ready: SW-A:Eth2 就绪状态为 false"
+      ],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:21:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-B:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": false,
+            "seq": 13,
+            "received_at": "2026-12-02T02:27:27.659426Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:10:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-A:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 8,
+            "received_at": "2026-12-02T02:27:27.636099Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "active": false,
+      "mutual": true,
+      "batch_match": true,
+      "ready": false,
+      "reasons": [
+        "port_not_ready: SW-A:Eth3 就绪状态为 false"
+      ],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:22:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-B:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": false,
+            "seq": 14,
+            "received_at": "2026-12-02T02:27:27.662782Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:11:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-A:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 9,
+            "received_at": "2026-12-02T02:27:27.637697Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-B:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 10,
+            "received_at": "2026-12-02T02:27:27.639343Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-A:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 11,
+            "received_at": "2026-12-02T02:27:27.640856Z"
+          }
+        }
+      ]
+    }
+  ],
+  "generated_at": "2026-12-02T02:27:27.664464Z"
+}
+  [PASS] Eth3 失效后活动数 = 1 < 2  -> active_count=1
+  [PASS] 门槛闸门关闭 forwarding_ready=false
+
+--> POST /api/flows/flow-demo-002/send
+{
+  "frame_id": "frame-reject-0002"
+}
+<-- 200
+{
+  "attempt_seq": 7,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-002",
+  "frame_id": "frame-reject-0002",
+  "note": null,
+  "at": "2026-12-02T02:27:27.668138Z",
+  "min_active_links": 2,
+  "active_link_count": 1,
+  "outcome": "rejected",
+  "reason": "INSUFFICIENT_ACTIVE_LINKS",
+  "message": "当前活动链路 1 条，低于设定门槛 2 条，按演练规则拒绝发帧；请先恢复足够的活动成员链路",
+  "selection": null,
+  "selected": null,
+  "pin": null
+}
+  [PASS] flow-demo-002 在门槛不足时被拒  -> rejected
+  [PASS] 拒发原因仍为 INSUFFICIENT_ACTIVE_LINKS  -> INSUFFICIENT_ACTIVE_LINKS count=1
+
+======================================================================================
+  步骤 8｜全部端口以更新采样报告恢复 -> 活动链路 4 条，转发恢复
+======================================================================================
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth1",
+  "sampled_at": "2026-12-02T10:30:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth1"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth1 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth1",
+  "seq": 15,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:30:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 15,
+    "received_at": "2026-12-02T02:27:27.669711Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth1",
+    "sampled_at": "2026-12-02T02:20:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth1"
+    },
+    "peer_port_ref": "SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 12,
+    "received_at": "2026-12-02T02:27:27.650376Z"
+  }
+}
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth2",
+  "sampled_at": "2026-12-02T10:31:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth2"
+  },
+  "batch": "BATCH-20261202-A",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth2 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth2",
+  "seq": 16,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:31:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-B:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": true,
+    "seq": 16,
+    "received_at": "2026-12-02T02:27:27.671415Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth2",
+    "sampled_at": "2026-12-02T02:21:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth2"
+    },
+    "peer_port_ref": "SW-B:Eth2",
+    "batch": "BATCH-20261202-A",
+    "ready": false,
+    "seq": 13,
+    "received_at": "2026-12-02T02:27:27.659426Z"
+  }
+}
+
+--> POST /api/reports
+{
+  "device": "SW-A",
+  "port": "Eth3",
+  "sampled_at": "2026-12-02T10:32:00+08:00",
+  "peer_port": {
+    "device": "SW-B",
+    "port": "Eth3"
+  },
+  "batch": "BATCH-20261202-B",
+  "ready": true
+}
+<-- 200
+{
+  "applied": true,
+  "reason": null,
+  "message": "端口 SW-A:Eth3 的报告已采用为最新报告，并覆盖此前报告",
+  "port": "SW-A:Eth3",
+  "seq": 17,
+  "stored": {
+    "device": "SW-A",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:32:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": true,
+    "seq": 17,
+    "received_at": "2026-12-02T02:27:27.673143Z"
+  },
+  "previous": {
+    "device": "SW-A",
+    "port": "Eth3",
+    "sampled_at": "2026-12-02T02:22:00Z",
+    "peer_port": {
+      "device": "SW-B",
+      "port": "Eth3"
+    },
+    "peer_port_ref": "SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "ready": false,
+    "seq": 14,
+    "received_at": "2026-12-02T02:27:27.662782Z"
+  }
+}
+
+--> GET /api/status
+<-- 200
+{
+  "group_id": "LAG-1",
+  "min_active_links": 2,
+  "active_count": 4,
+  "candidate_count": 4,
+  "forwarding_ready": true,
+  "links": [
+    {
+      "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:30:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-B:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 15,
+            "received_at": "2026-12-02T02:27:27.669711Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth1",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth1",
+            "sampled_at": "2026-12-02T02:05:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth1"
+            },
+            "peer_port_ref": "SW-A:Eth1",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 3,
+            "received_at": "2026-12-02T02:27:27.623765Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth2 <-> SW-B:Eth2",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-A",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:31:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-B:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 16,
+            "received_at": "2026-12-02T02:27:27.671415Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth2",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth2",
+            "sampled_at": "2026-12-02T02:10:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth2"
+            },
+            "peer_port_ref": "SW-A:Eth2",
+            "batch": "BATCH-20261202-A",
+            "ready": true,
+            "seq": 8,
+            "received_at": "2026-12-02T02:27:27.636099Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:32:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-B:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 17,
+            "received_at": "2026-12-02T02:27:27.673143Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth3",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth3",
+            "sampled_at": "2026-12-02T02:11:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth3"
+            },
+            "peer_port_ref": "SW-A:Eth3",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 9,
+            "received_at": "2026-12-02T02:27:27.637697Z"
+          }
+        }
+      ]
+    },
+    {
+      "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+      "active": true,
+      "mutual": true,
+      "batch_match": true,
+      "ready": true,
+      "reasons": [],
+      "batch": "BATCH-20261202-B",
+      "endpoints": [
+        {
+          "device": "SW-A",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-A",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-B",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-B:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 10,
+            "received_at": "2026-12-02T02:27:27.639343Z"
+          }
+        },
+        {
+          "device": "SW-B",
+          "port": "Eth4",
+          "report": {
+            "device": "SW-B",
+            "port": "Eth4",
+            "sampled_at": "2026-12-02T02:12:00Z",
+            "peer_port": {
+              "device": "SW-A",
+              "port": "Eth4"
+            },
+            "peer_port_ref": "SW-A:Eth4",
+            "batch": "BATCH-20261202-B",
+            "ready": true,
+            "seq": 11,
+            "received_at": "2026-12-02T02:27:27.640856Z"
+          }
+        }
+      ]
+    }
+  ],
+  "generated_at": "2026-12-02T02:27:27.674791Z"
+}
+  [PASS] 恢复后活动链路数回到 4  -> active_count=4
+  [PASS] forwarding_ready=true
+
+--> POST /api/flows/flow-recover-003/send
+{
+  "frame_id": "frame-recover-0001"
+}
+<-- 200
+{
+  "attempt_seq": 8,
+  "group_id": "LAG-1",
+  "flow_id": "flow-recover-003",
+  "frame_id": "frame-recover-0001",
+  "note": null,
+  "at": "2026-12-02T02:27:27.677314Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-recover-0001 已按流 flow-recover-003 沿活动链路 SW-A:Eth3 <-> SW-B:Eth3 转发（选线方式：new）",
+  "selection": "new",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+    "batch": "BATCH-20261202-B",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth3"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth3"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth3",
+      "SW-B": "Eth3"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-recover-003",
+    "pinned_link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+    "use_count": 1
+  }
+}
+  [PASS] 新流 flow-recover-003 恢复后转发成功  -> forwarded/new ports={"SW-A": "Eth3", "SW-B": "Eth3"}
+
+--> POST /api/flows/flow-demo-001/send
+{
+  "frame_id": "frame-recover-0002"
+}
+<-- 200
+{
+  "attempt_seq": 9,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-001",
+  "frame_id": "frame-recover-0002",
+  "note": null,
+  "at": "2026-12-02T02:27:27.679121Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-recover-0002 已按流 flow-demo-001 沿活动链路 SW-A:Eth4 <-> SW-B:Eth4 转发（选线方式：sticky）",
+  "selection": "sticky",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "batch": "BATCH-20261202-B",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth4"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth4"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth4",
+      "SW-B": "Eth4"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-001",
+    "pinned_link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+    "use_count": 5
+  }
+}
+  [PASS] 旧流 flow-demo-001 恢复后继续沿其仍活动的 Eth4 成员转发（sticky）  -> selection=sticky link=SW-A:Eth4 <-> SW-B:Eth4
+
+--> POST /api/flows/flow-demo-002/send
+{
+  "frame_id": "frame-recover-0003"
+}
+<-- 200
+{
+  "attempt_seq": 10,
+  "group_id": "LAG-1",
+  "flow_id": "flow-demo-002",
+  "frame_id": "frame-recover-0003",
+  "note": null,
+  "at": "2026-12-02T02:27:27.680812Z",
+  "min_active_links": 2,
+  "active_link_count": 4,
+  "outcome": "forwarded",
+  "reason": null,
+  "message": "帧 frame-recover-0003 已按流 flow-demo-002 沿活动链路 SW-A:Eth1 <-> SW-B:Eth1 转发（选线方式：sticky）",
+  "selection": "sticky",
+  "old_link_id": null,
+  "selected": {
+    "link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "batch": "BATCH-20261202-A",
+    "endpoints": [
+      {
+        "device": "SW-A",
+        "port": "Eth1"
+      },
+      {
+        "device": "SW-B",
+        "port": "Eth1"
+      }
+    ],
+    "selected_ports": {
+      "SW-A": "Eth1",
+      "SW-B": "Eth1"
+    }
+  },
+  "pin": {
+    "flow_id": "flow-demo-002",
+    "pinned_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+    "use_count": 2
+  }
+}
+  [PASS] 旧流 flow-demo-002 原成员 Eth1 恢复后继续沿用（sticky）  -> selection=sticky link=SW-A:Eth1 <-> SW-B:Eth1
+
+======================================================================================
+  步骤 9｜审计总览：流绑定表与最近事件
+======================================================================================
+
+--> GET /api/flows
+<-- 200
+{
+  "count": 3,
+  "flows": [
+    {
+      "flow_id": "flow-demo-001",
+      "pinned_link_id": "SW-A:Eth4 <-> SW-B:Eth4",
+      "use_count": 5,
+      "created_at": "2026-12-02T02:27:27.644931Z",
+      "last_used_at": "2026-12-02T02:27:27.679121Z",
+      "events": [
+        {
+          "at": "2026-12-02T02:27:27.644931Z",
+          "type": "pin_created",
+          "reason": "first_send_hash",
+          "link_id": "SW-A:Eth1 <-> SW-B:Eth1"
+        },
+        {
+          "at": "2026-12-02T02:27:27.654455Z",
+          "type": "pin_reassigned",
+          "reason": "pinned_member_no_longer_active",
+          "old_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+          "new_link_id": "SW-A:Eth4 <-> SW-B:Eth4"
+        }
+      ]
+    },
+    {
+      "flow_id": "flow-demo-002",
+      "pinned_link_id": "SW-A:Eth1 <-> SW-B:Eth1",
+      "use_count": 2,
+      "created_at": "2026-12-02T02:27:27.648524Z",
+      "last_used_at": "2026-12-02T02:27:27.680812Z",
+      "events": [
+        {
+          "at": "2026-12-02T02:27:27.648524Z",
+          "type": "pin_created",
+          "reason": "first_send_hash",
+          "link_id": "SW-A:Eth1 <-> SW-B:Eth1"
+        }
+      ]
+    },
+    {
+      "flow_id": "flow-recover-003",
+      "pinned_link_id": "SW-A:Eth3 <-> SW-B:Eth3",
+      "use_count": 1,
+      "created_at": "2026-12-02T02:27:27.677314Z",
+      "last_used_at": "2026-12-02T02:27:27.677314Z",
+      "events": [
+        {
+          "at": "2026-12-02T02:27:27.677314Z",
+          "type": "pin_created",
+          "reason": "first_send_hash",
+          "link_id": "SW-A:Eth3 <-> SW-B:Eth3"
+        }
+      ]
+    }
+  ]
+}
+
+流绑定摘要：
+  - flow-demo-001    pinned=SW-A:Eth4 <-> SW-B:Eth4                    use_count=5 events=2
+  - flow-demo-002    pinned=SW-A:Eth1 <-> SW-B:Eth1                    use_count=2 events=1
+  - flow-recover-003 pinned=SW-A:Eth3 <-> SW-B:Eth3                    use_count=1 events=1
+
+最近 12 条事件（最新在前）：
+  2026-12-02T02:27:27.680833Z  frame_forwarded          {"flow_id": "flow-demo-002", "frame_id": "frame-recover-0003", "link_id": "SW-A:Eth1 <-> SW-B:Eth1", "selection": "sticky"}
+  2026-12-02T02:27:27.679143Z  frame_forwarded          {"flow_id": "flow-demo-001", "frame_id": "frame-recover-0002", "link_id": "SW-A:Eth4 <-> SW-B:Eth4", "selection": "sticky"}
+  2026-12-02T02:27:27.677389Z  frame_forwarded          {"flow_id": "flow-recover-003", "frame_id": "frame-recover-0001", "link_id": "SW-A:Eth3 <-> SW-B:Eth3", "selection": "new"}
+  2026-12-02T02:27:27.677365Z  flow_pinned              {"flow_id": "flow-recover-003", "link_id": "SW-A:Eth3 <-> SW-B:Eth3", "selection": "new"}
+  2026-12-02T02:27:27.673165Z  report_accepted          {"port": "SW-A:Eth3", "seq": 17, "sampled_at": "2026-12-02T02:32:00Z", "peer_port": "SW-B:Eth3", "batch": "BATCH-20261202-B", "ready": true, "superseded": true}
+  2026-12-02T02:27:27.671440Z  report_accepted          {"port": "SW-A:Eth2", "seq": 16, "sampled_at": "2026-12-02T02:31:00Z", "peer_port": "SW-B:Eth2", "batch": "BATCH-20261202-A", "ready": true, "superseded": true}
+  2026-12-02T02:27:27.669742Z  report_accepted          {"port": "SW-A:Eth1", "seq": 15, "sampled_at": "2026-12-02T02:30:00Z", "peer_port": "SW-B:Eth1", "batch": "BATCH-20261202-A", "ready": true, "superseded": true}
+  2026-12-02T02:27:27.668159Z  frame_rejected           {"flow_id": "flow-demo-002", "frame_id": "frame-reject-0002", "active_count": 1, "min_active_links": 2, "reason": "INSUFFICIENT_ACTIVE_LINKS"}
+  2026-12-02T02:27:27.662806Z  report_accepted          {"port": "SW-A:Eth3", "seq": 14, "sampled_at": "2026-12-02T02:22:00Z", "peer_port": "SW-B:Eth3", "batch": "BATCH-20261202-B", "ready": false, "superseded": true}
+  2026-12-02T02:27:27.659440Z  report_accepted          {"port": "SW-A:Eth2", "seq": 13, "sampled_at": "2026-12-02T02:21:00Z", "peer_port": "SW-B:Eth2", "batch": "BATCH-20261202-A", "ready": false, "superseded": true}
+  2026-12-02T02:27:27.656241Z  frame_forwarded          {"flow_id": "flow-demo-001", "frame_id": "frame-failover-002", "link_id": "SW-A:Eth4 <-> SW-B:Eth4", "selection": "sticky"}
+  2026-12-02T02:27:27.654506Z  frame_forwarded          {"flow_id": "flow-demo-001", "frame_id": "frame-failover-001", "link_id": "SW-A:Eth4 <-> SW-B:Eth4", "selection": "reassigned"}
+
+======================================================================================
+  演示断言汇总
+======================================================================================
+
+共 49 项断言：通过 49，失败 0
+✅ 演示全部符合预期：乱序旧报告被忽略、门槛拒发、恢复转发、流粘性与失员换线均验证通过。
+   可打开交互式文档查看：http://127.0.0.1:8000/docs

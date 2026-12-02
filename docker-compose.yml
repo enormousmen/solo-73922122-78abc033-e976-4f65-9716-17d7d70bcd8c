@@ -1,0 +1,28 @@
+name: lag-drill
+
+services:
+  lag-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lag-drill:1.0.0
+    container_name: lag-drill
+    ports:
+      # 宿主机端口可用 PORT 覆盖：PORT=8080 docker compose up
+      - "${PORT:-8000}:8000"
+    environment:
+      # 单组聚合标识与活动链路门槛（低于该数拒发帧）
+      LAG_GROUP_ID: "${LAG_GROUP_ID:-LAG-1}"
+      MIN_ACTIVE_LINKS: "${MIN_ACTIVE_LINKS:-2}"
+      TZ: "Asia/Shanghai"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: "unless-stopped"
